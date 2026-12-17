@@ -15,7 +15,15 @@ branch="${PARAM_branch:-satcpt}"
 inventory="${PARAM_inventory:-conf/contperf/inventory.${branch}.ini}"
 product="${PARAM_product:-satellite}"
 if [[ "$product" == 'satellite' ]]; then
-    sat_version="${PARAM_sat_version:-stream}"
+    if [[ -z "${PARAM_sat_version:-}" ]]; then
+        if [[ -n "${BUILD_URL:-}" ]]; then
+            echo "ERROR: PARAM_sat_version is empty in CI; refusing to fall back to 'stream'" >&2
+            exit 1
+        fi
+        echo "WARNING: PARAM_sat_version is empty, falling back to 'stream'" >&2
+        PARAM_sat_version=stream
+    fi
+    sat_version="$PARAM_sat_version"
 elif [[ "$product" == 'foreman' ]]; then
     foreman_version="${PARAM_foreman_version:-nightly}"
     katello_version="${PARAM_katello_version:-nightly}"
