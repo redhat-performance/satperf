@@ -476,7 +476,20 @@ def write_dropins(units, dropin_name, mount_specs):
 
 def restart_units(units):
     """Reload systemd and restart the affected container services."""
-    service_names = [f"{unit}.service" for unit in units]
+    service_names = []
+    for unit in units:
+        if unit.endswith("@"):
+            # Template unit (e.g. pulp-worker@): restart its running instances.
+            listed = run(
+                ["systemctl", "list-units", f"{unit}*.service", "--no-legend", "--plain"],
+                capture_output=True,
+            )
+            service_names.extend(line.split()[0] for line in listed.stdout.splitlines() if line.strip())
+        else:
+            service_names.append(f"{unit}.service")
+    if not service_names:
+        run(["systemctl", "daemon-reload"])
+        return
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "restart", *service_names])
     status = run(["systemctl", "is-active", *service_names], capture_output=True)

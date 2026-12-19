@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Build a patched Foreman container image from a list of GitHub PRs or local diffs.
+"""Build a patched container image from GitHub PRs, local diffs and/or RPMs.
 
-Generates a Containerfile that layers PR diffs onto an RPM-based Foreman
-image (e.g. quay.io/foreman/foreman:nightly), builds it with podman, and
-prints the resulting tag for use with foremanctl.
+Generates a Containerfile that layers RPMs and PR diffs onto an RPM-based
+product image (e.g. quay.io/foreman/foreman:nightly), builds it with podman,
+and prints the resulting tag. The base image's own USER is restored at the end.
+
+Usage (RPMs: URL, NVR or local path, installed in a single dnf transaction):
+    ./build_patched_container_image.py \\
+        --base quay.io/foreman/candlepin:foreman-nightly \\
+        --rpm https://rpms.example.com/tomcat-10.1.49-6.el10.noarch.rpm \\
+        --tag localhost/candlepin:patched
 
 Usage (apply_prs format — same as the Ansible role):
     ./build_patched_foreman.py --apply-prs '{
@@ -302,8 +308,65 @@ def gem_install_cmd(gem_spec):
     return f'gem install --no-document {gem_spec}'
 
 
-def generate_containerfile(pr_groups, base_image, gems, gems_remove, spec_patches, spec_removes, rebuild_assets):
-    """Generate a Containerfile that applies PR diffs to the base image.
+def is_url(spec):
+    return spec.startswith(('http://', 'https://'))
+
+
+def stage_rpms(rpm_specs, build_dir, download=True):
+    """Put URL and file RPMs into the build context; pass NVRs through.
+
+    URLs are downloaded on the host rather than inside the build: the host is
+    where CA trust, proxies and credentials for internal mirrors are set up,
+    and the product image usually lacks them.
+
+    Returns (dnf_args, nvras): dnf_args are the specs as seen inside the build
+    (NVRs unchanged, staged files under /tmp/rpms/); nvras are the
+    name-version-release.arch of staged files, used to verify the result.
+    """
+    rpm_dir = os.path.join(build_dir, 'rpms')
+    dnf_args = []
+    nvras = []
+    for spec in rpm_specs:
+        if not (is_url(spec) or os.path.isfile(spec)):
+            dnf_args.append(spec)
+            continue
+        name = os.path.basename(spec)
+        os.makedirs(rpm_dir, exist_ok=True)
+        if is_url(spec) and not download:
+            log.info('Would download %s', spec)
+        elif is_url(spec):
+            log.info('Downloading %s', spec)
+            result = subprocess.run(['curl', '-fsSL', '-o', os.path.join(rpm_dir, name), spec],
+                                    capture_output=True, text=True)
+            if result.returncode != 0:
+                log.error('Failed to download %s: %s', spec, result.stderr.strip())
+                sys.exit(1)
+        else:
+            shutil.copy2(spec, rpm_dir)
+        dnf_args.append(f'/tmp/rpms/{name}')
+        nvras.append(name.removesuffix('.rpm'))
+    return dnf_args, nvras
+
+
+def rpm_install_lines(dnf_args, has_local):
+    # Staged URL/file RPMs may come from ad-hoc unsigned builds.
+    nogpgcheck = any(a.startswith('/tmp/rpms/') for a in dnf_args)
+    lines = ['', '# Install RPMs']
+    if has_local:
+        lines.append('COPY rpms/ /tmp/rpms/')
+    specs = ' \\\n        '.join(dnf_args)
+    lines.append(
+        f'RUN dnf install -y --nodocs{" --nogpgcheck" if nogpgcheck else ""} \\\n'
+        f'        {specs} && \\\n'
+        f'    dnf clean all{" && rm -rf /tmp/rpms" if has_local else ""}'
+    )
+    return lines
+
+
+def generate_containerfile(pr_groups, base_image, gems, gems_remove, spec_patches, spec_removes, rebuild_assets,
+                           rpm_args=(), has_local_rpms=False, final_user='foreman',
+                           entrypoint=None, cmd=None):
+    """Generate a Containerfile that applies RPMs and PR diffs to the base image.
 
     pr_groups is a list of (org, repo, pr_number, diff_file, base_dir, excludes).
     spec_patches is a list of (base_dir, gem_name, old_version, new_version) for version updates.
@@ -312,9 +375,12 @@ def generate_containerfile(pr_groups, base_image, gems, gems_remove, spec_patche
     lines = [
         f'FROM {base_image}',
         'USER root',
-        '',
-        'RUN dnf install -y --nodocs patchutils && dnf clean all',
     ]
+    if pr_groups:
+        lines += ['', 'RUN dnf install -y --nodocs patchutils && dnf clean all']
+
+    if rpm_args:
+        lines += rpm_install_lines(rpm_args, has_local_rpms)
 
     if gems_remove:
         lines.append('')
@@ -385,20 +451,191 @@ def generate_containerfile(pr_groups, base_image, gems, gems_remove, spec_patche
         lines.append('    RAILS_ENV=production DATABASE_URL=nulldb://nohost \\')
         lines.append('    bundle exec rake assets:precompile')
 
-    lines.append('')
-    lines.append('RUN dnf remove -y patchutils && dnf clean all && rm -f /tmp/*.diff')
-    lines.append('USER foreman')
+    if pr_groups:
+        lines.append('')
+        lines.append('RUN dnf remove -y patchutils && dnf clean all && rm -f /tmp/*.diff')
+    lines.append(f'USER {final_user}')
+    if entrypoint:
+        lines.append(f'ENTRYPOINT {json.dumps([str(arg) for arg in entrypoint])}')
+    if cmd:
+        lines.append(f'CMD {json.dumps([str(arg) for arg in cmd])}')
     lines.append('')
 
     return '\n'.join(lines)
 
 
-def build_image(build_dir, tag):
+def build_image(build_dir, tag, labels=None, authfile=None):
     """Run podman build and return success status."""
-    cmd = ['podman', 'build', '-t', tag, '-f', 'Containerfile', '.']
+    cmd = ['podman', 'build', '-t', tag, '-f', 'Containerfile']
+    for key, value in (labels or {}).items():
+        cmd += ['--label', f'{key}={value}']
+    if authfile:
+        cmd += ['--authfile', authfile]
+    cmd.append('.')
     log.info('Building: %s', ' '.join(cmd))
     result = subprocess.run(cmd, cwd=build_dir)
     return result.returncode == 0
+
+
+def ensure_base_image(base, authfile=None, pull=True):
+    """Make sure the base image is in local storage; pull it if allowed."""
+    if subprocess.run(['podman', 'image', 'exists', base]).returncode == 0:
+        return True
+    if not pull:
+        return False
+    cmd = ['podman', 'pull', '-q']
+    if authfile:
+        cmd += ['--authfile', authfile]
+    cmd.append(base)
+    log.info('Pulling base image %s', base)
+    return subprocess.run(cmd, capture_output=True, text=True).returncode == 0
+
+
+def image_user(image):
+    """Return the image's configured USER (empty string means root)."""
+    result = subprocess.run(
+        ['podman', 'image', 'inspect', '--format', '{{.Config.User}}', image],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or 'root'
+
+
+def installed_nvras(image, names):
+    """Return {name: nvra} for the given package names installed in image."""
+    result = subprocess.run(
+        ['podman', 'run', '--rm', '--entrypoint', 'rpm', image,
+         '-q', '--qf', '%{NAME} %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\\n', *names],
+        capture_output=True, text=True,
+    )
+    found = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            found[parts[0]] = parts[1]
+    return found
+
+
+def nvra_name(nvra):
+    """'tomcat-lib-10.1.49-6.el10.noarch' -> 'tomcat-lib'."""
+    return nvra.rsplit('.', 1)[0].rsplit('-', 2)[0]
+
+
+def report_rpms(base, tag, nvras):
+    """Log requested vs installed RPMs; warn when an entry did not take effect."""
+    if not nvras:
+        return
+    names = [nvra_name(n) for n in nvras]
+    before = installed_nvras(base, names)
+    after = installed_nvras(tag, names)
+    for nvra, name in zip(nvras, names):
+        got = after.get(name, 'not installed')
+        if before.get(name) == nvra:
+            log.warning('%s: base image already provides %s; the entry is obsolete', name, nvra)
+        elif got != nvra:
+            log.warning('%s: requested %s but image has %s', name, nvra, got)
+        else:
+            log.info('%s: %s -> %s', name, before.get(name, 'not installed'), got)
+
+
+def collect_pr_entries(build_dir, apply_prs=None, prs=(), diffs=(), excludes=None):
+    """Fetch/copy diffs into build_dir; return pr_groups for generate_containerfile."""
+    pr_entries = []
+    if apply_prs:
+        for target in apply_prs['targets']:
+            org = target['org']
+            repo = target['repo']
+            base_dir = target['base_dir']
+            forge = target.get('forge', DEFAULT_FORGE)
+            target_excludes = target.get('exclude_patterns', DEFAULT_EXCLUDES)
+            for pr_number in target['prs']:
+                diff_file = fetch_diff(org, repo, int(pr_number), build_dir, forge)
+                pr_entries.append((org, repo, int(pr_number), diff_file, base_dir, target_excludes))
+        return pr_entries
+
+    excludes = excludes or DEFAULT_EXCLUDES
+    for org, repo, pr_number in prs:
+        diff_file = fetch_diff(org, repo, pr_number, build_dir)
+        base_dir = '/usr/share/foreman' if repo == 'foreman' else f'/usr/share/gems/gems/{repo}-*'
+        pr_entries.append((org, repo, pr_number, diff_file, base_dir, excludes))
+    for org, repo, diff_path in diffs:
+        diff_file = copy_diff(org, repo, diff_path, build_dir)
+        base_dir = '/usr/share/foreman' if repo == 'foreman' else f'/usr/share/gems/gems/{repo}-*'
+        pr_entries.append((org, repo, os.path.basename(diff_path), diff_file, base_dir, excludes))
+    return pr_entries
+
+
+def gem_changes(pr_entries, build_dir):
+    """Derive gem installs/removals and gemspec patches from the PR diffs."""
+    auto_gems = []
+    auto_removes = set()
+    spec_patches = []  # (base_dir, gem_name, old_version, new_version)
+    spec_removes = []  # (base_dir, gem_name)
+    for _, _, _, diff_file, base_dir, _ in pr_entries:
+        gems_install, gems_remove, old_versions = parse_gemspec_changes(os.path.join(build_dir, diff_file))
+        if gems_install or gems_remove:
+            log.info('Gemspec changes detected in %s: install=%s remove=%s',
+                     diff_file, gems_install, gems_remove)
+        auto_gems.extend(gems_install)
+        auto_removes.update(gems_remove)
+        for gem_spec in gems_install:
+            gem_name = gem_spec.split(':')[0]
+            new_version = gem_spec.split(':', 1)[1] if ':' in gem_spec else None
+            old_version = old_versions.get(gem_name)
+            if old_version or new_version:
+                spec_patches.append((base_dir, gem_name, old_version, new_version))
+        for gem_name in gems_remove:
+            spec_removes.append((base_dir, gem_name))
+    return auto_gems, sorted(auto_removes), spec_patches, spec_removes
+
+
+def build_patched_image(base, tag, rpms=(), apply_prs=None, prs=(), diffs=(), excludes=None,
+                        rebuild_assets=False, labels=None, authfile=None,
+                        dry_run=False, keep_builddir=False, entrypoint=None, cmd=None):
+    """Build tag from base with the given RPMs and patches. Returns True on success."""
+    if not ensure_base_image(base, authfile, pull=not dry_run) and not dry_run:
+        log.error('Cannot pull base image %s', base)
+        return False
+    final_user = image_user(base)
+    if final_user is None:
+        if not dry_run:
+            log.error('Cannot inspect base image %s', base)
+            return False
+        log.warning('Base image %s not in local storage; assuming USER root for the dry run', base)
+        final_user = 'root'
+
+    build_dir = tempfile.mkdtemp(prefix='patched-image-')
+    log.info('Build directory: %s', build_dir)
+    try:
+        pr_entries = collect_pr_entries(build_dir, apply_prs, prs, diffs, excludes)
+        gems, removes, spec_patches, spec_removes = gem_changes(pr_entries, build_dir)
+        rpm_args, nvras = stage_rpms(rpms, build_dir, download=not dry_run)
+
+        containerfile = generate_containerfile(
+            pr_entries, base, gems, removes, spec_patches, spec_removes, rebuild_assets,
+            rpm_args=rpm_args, has_local_rpms=os.path.isdir(os.path.join(build_dir, 'rpms')),
+            final_user=final_user, entrypoint=entrypoint, cmd=cmd,
+        )
+        cf_path = os.path.join(build_dir, 'Containerfile')
+        with open(cf_path, 'w') as f:
+            f.write(containerfile)
+
+        if dry_run:
+            print(containerfile)
+            log.info('Dry run — Containerfile written to %s', cf_path)
+            return True
+
+        if not build_image(build_dir, tag, labels, authfile):
+            log.error('Build failed')
+            return False
+        report_rpms(base, tag, nvras)
+        return True
+    finally:
+        if keep_builddir:
+            log.info('Build directory kept: %s', build_dir)
+        else:
+            shutil.rmtree(build_dir, ignore_errors=True)
 
 
 def main():
@@ -423,6 +660,18 @@ def main():
         '--diff', action='append', type=parse_diff,
         metavar='ORG/REPO:/PATH/TO.diff',
         help='Local diff to apply (repeatable). E.g. theforeman/foreman:/tmp/foreman.diff',
+    )
+    parser.add_argument(
+        '--rpm', action='append', metavar='URL|NVR|PATH',
+        help='RPM to install (repeatable); all are installed in one dnf transaction',
+    )
+    parser.add_argument(
+        '--label', action='append', metavar='KEY=VALUE',
+        help='Label to set on the built image (repeatable)',
+    )
+    parser.add_argument(
+        '--authfile', metavar='PATH',
+        help='Registry auth file for pulling the base image',
     )
 
     parser.add_argument(
@@ -451,8 +700,14 @@ def main():
     )
     args = parser.parse_args()
 
-    if not args.apply_prs and not args.pr and not args.diff:
-        parser.error('one of --apply-prs, --pr, or --diff is required')
+    if not (args.apply_prs or args.pr or args.diff or args.rpm):
+        parser.error('one of --apply-prs, --pr, --diff or --rpm is required')
+    labels = {}
+    for item in args.label or []:
+        key, sep, value = item.partition('=')
+        if not sep:
+            parser.error(f'Invalid --label {item!r}, expected KEY=VALUE')
+        labels[key] = value
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -460,96 +715,20 @@ def main():
         stream=sys.stderr,
     )
 
-    build_dir = tempfile.mkdtemp(prefix='foreman-patch-')
-    log.info('Build directory: %s', build_dir)
-
-    try:
-        pr_entries = []
-
-        if args.apply_prs:
-            data = parse_apply_prs(args.apply_prs)
-            for target in data['targets']:
-                org = target['org']
-                repo = target['repo']
-                base_dir = target['base_dir']
-                forge = target.get('forge', DEFAULT_FORGE)
-                excludes = target.get('exclude_patterns', DEFAULT_EXCLUDES)
-                for pr_number in target['prs']:
-                    diff_file = fetch_diff(
-                        org, repo, int(pr_number), build_dir, forge,
-                    )
-                    pr_entries.append(
-                        (org, repo, int(pr_number), diff_file, base_dir, excludes)
-                    )
-        else:
-            excludes = args.exclude or DEFAULT_EXCLUDES
-            for org, repo, pr_number in args.pr or []:
-                diff_file = fetch_diff(org, repo, pr_number, build_dir)
-                base_dir = '/usr/share/foreman' if repo == 'foreman' else \
-                    f'/usr/share/gems/gems/{repo}-*'
-                pr_entries.append(
-                    (org, repo, pr_number, diff_file, base_dir, excludes)
-                )
-            for org, repo, diff_path in args.diff or []:
-                diff_file = copy_diff(org, repo, diff_path, build_dir)
-                base_dir = '/usr/share/foreman' if repo == 'foreman' else \
-                    f'/usr/share/gems/gems/{repo}-*'
-                pr_entries.append(
-                    (org, repo, os.path.basename(diff_path), diff_file, base_dir, excludes)
-                )
-
-        auto_gems = []
-        auto_removes = set()
-        spec_patches = []  # (base_dir, gem_name, old_version, new_version)
-        spec_removes = []  # (base_dir, gem_name)
-        for _, _, pr_number, diff_file, base_dir, _ in pr_entries:
-            diff_path = os.path.join(build_dir, diff_file)
-            gems_install, gems_remove, old_versions = parse_gemspec_changes(diff_path)
-            if gems_install or gems_remove:
-                log.info('Gemspec changes detected in %s: install=%s remove=%s',
-                         diff_file, gems_install, gems_remove)
-            auto_gems.extend(gems_install)
-            auto_removes.update(gems_remove)
-            for gem_spec in gems_install:
-                gem_name = gem_spec.split(':')[0]
-                new_version = gem_spec.split(':', 1)[1] if ':' in gem_spec else None
-                old_version = old_versions.get(gem_name)
-                if old_version or new_version:
-                    spec_patches.append((base_dir, gem_name, old_version, new_version))
-            for gem_name in gems_remove:
-                spec_removes.append((base_dir, gem_name))
-
-        all_gems = auto_gems
-        all_removes = sorted(auto_removes)
-
-        containerfile = generate_containerfile(
-            pr_entries, args.base, all_gems, all_removes, spec_patches, spec_removes, args.rebuild_assets,
-        )
-
-        cf_path = os.path.join(build_dir, 'Containerfile')
-        with open(cf_path, 'w') as f:
-            f.write(containerfile)
-
-        if args.dry_run:
-            print(containerfile)
-            log.info('Dry run — Containerfile written to %s', cf_path)
-            return
-
-        if not build_image(build_dir, args.tag):
-            log.error('Build failed')
-            sys.exit(1)
-
-        image, tag_part = args.tag.rsplit(':', 1)
+    ok = build_patched_image(
+        args.base, args.tag,
+        rpms=args.rpm or [],
+        apply_prs=parse_apply_prs(args.apply_prs) if args.apply_prs else None,
+        prs=args.pr or [], diffs=args.diff or [], excludes=args.exclude,
+        rebuild_assets=args.rebuild_assets, labels=labels, authfile=args.authfile,
+        dry_run=args.dry_run, keep_builddir=args.keep_builddir,
+    )
+    if not ok:
+        sys.exit(1)
+    if not args.dry_run:
         print(f'\nImage built: {args.tag}')
-        print('\nforemanctl images.yml override:')
-        print(f'  foreman_container_image: "{image}"')
-        print(f'  foreman_container_tag: "{tag_part}"')
-
-    finally:
-        if args.keep_builddir:
-            log.info('Build directory kept: %s', build_dir)
-        else:
-            shutil.rmtree(build_dir, ignore_errors=True)
+        print('Point the service at it with an /etc/containers/systemd/<service>.image.d/ drop-in:')
+        print(f'  [Image]\n  Image={args.tag}\n  Policy=never')
 
 
 if __name__ == '__main__':

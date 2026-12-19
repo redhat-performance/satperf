@@ -23,6 +23,15 @@
 #                       overlaid back via a quadlet Volume= bind-mount drop-in,
 #                       and the service restarted. base_dir is the path inside
 #                       the container. Always the diff method.
+#       post_apply    - optional list of commands (each an argv list) run in
+#                       order once the patch is in place (after the container
+#                       overlay, when one is targeted) - e.g. a migration the
+#                       patch adds and the service reload its host-path code
+#                       needs:
+#                       [["foreman-rake","db:migrate"],["satellite-maintain","service","restart"]].
+#                       Run in base_dir for host-path targets; for a container
+#                       target they run on the host (e.g. ["podman","exec",...]).
+#                       Idempotent commands only.
 
 - name: Parse apply_prs into a list of one-or-more entries (extra_vars cannot be overwritten by set_fact)
   # Accepts, as a string or already-native YAML/JSON:
@@ -49,14 +58,14 @@
            if (apply_prs | trim | first == '[')
          else (('[' ~ apply_prs ~ ']') | from_yaml) }}
 
-- name: Normalize into _apply_prs (full {method, targets} dict)
+- name: Normalize into _apply_prs_full (full {method, targets} dict)
   # A single parsed item that already has its own "targets" key is an
   # old-style full object - use it as-is (preserving its own "method").
   # Otherwise the parsed item(s) are themselves the targets: wrap them,
   # deriving "method" from apply_prs_method (default 'diff'). _apply_prs_items
   # is already a genuine list (from_yaml/from_json above), so no coercion here.
   ansible.builtin.set_fact:
-    _apply_prs: >-
+    _apply_prs_full: >-
       {{ _apply_prs_items[0]
          if (_apply_prs_items | length == 1 and _apply_prs_items[0].targets is defined)
          else {'method': apply_prs_method | default('diff'), 'targets': _apply_prs_items} }}
@@ -71,19 +80,20 @@
       - '*/docs/*'
       - '*/development/*'
 
-- name: Validate _apply_prs.targets
+- name: Validate _apply_prs_full.targets
   run_once: true
   ansible.builtin.assert:
     that:
-      - _apply_prs.targets is sequence and _apply_prs.targets is not string
+      - _apply_prs_full.targets is sequence and _apply_prs_full.targets is not string
       - item.org is defined and item.org | length > 0
       - item.repo is defined and item.repo | length > 0
       - item.base_dir is defined and item.base_dir | length > 0
       - item.prs is defined
       - item.prs is sequence and item.prs is not string
       - item.prs | length > 0
-    fail_msg: "Invalid _apply_prs.targets entry: {{ item }}"
-  loop: "{{ _apply_prs.targets }}"
+      - item.post_apply is not defined or (item.post_apply is sequence and item.post_apply is not string)
+    fail_msg: "Invalid _apply_prs_full.targets entry: {{ item }}"
+  loop: "{{ _apply_prs_full.targets }}"
 
 - name: Install patchutils (required for filterdiff)
   ansible.builtin.dnf:
@@ -92,14 +102,14 @@
     disable_plugin:
       - foreman-protector
   when: >-
-    _apply_prs.targets
+    _apply_prs_full.targets
     | selectattr('exclude_patterns', 'defined')
     | map(attribute='exclude_patterns')
     | select()
     | list
     | length > 0
     or (
-      _apply_prs.targets
+      _apply_prs_full.targets
       | rejectattr('exclude_patterns', 'defined')
       | list
       | length > 0
@@ -112,29 +122,32 @@
       set -o pipefail
 
       cd {{ item.0.base_dir }} &&
-      curl -L -N -sf
-      {{ item.0.forge | default('https://github.com') }}/{{ item.0.org }}/{{ item.0.repo }}/pull/{{ item.1 }}.{{ _apply_prs.method | default('diff') }}
+      {% set _pr_url = item.0.forge | default('https://github.com') ~ '/' ~ item.0.org ~ '/'
+                      ~ item.0.repo ~ '/pull/' ~ item.1 ~ '.'
+                      ~ (_apply_prs_full.method | default('diff')) %}
+      curl -L -N -sf {{ _pr_url }}
       {% set _excl = item.0.exclude_patterns if 'exclude_patterns' in item.0 else _apply_prs_default_exclude_patterns %}
       {% if _excl | length > 0 %}
       | filterdiff {{ _excl | map('regex_replace', '^(.*)$', '--exclude=\1') | join(' ') }}
       {% endif %}
-      | {{ 'git am' if _apply_prs.method | default('diff') == 'patch' else 'patch -b -p1 --forward' }}
-  loop: "{{ _apply_prs.targets | subelements('prs') }}"
+      | {{ 'git am' if _apply_prs_full.method | default('diff') == 'patch' else 'patch -b -p1 --forward' }}
+  loop: "{{ _apply_prs_full.targets | subelements('prs') }}"
   loop_control:
     label: "{{ item.0.org }}/{{ item.0.repo }}#{{ item.1 }}"
   when: item.0.container is not defined
-  register: _apply_pr_result
-  changed_when: _apply_pr_result.rc == 0
+  register: _apply_prs_result
+  changed_when: _apply_prs_result.rc == 0
   failed_when:
-    - _apply_pr_result.rc != 0
-    - "'Reversed (or previously applied) patch detected' not in _apply_pr_result.stdout"
-    - "'which already exists' not in _apply_pr_result.stdout"
+    - _apply_prs_result.rc != 0
+    - "'Reversed (or previously applied) patch detected' not in _apply_prs_result.stdout"
+    - "'which already exists' not in _apply_prs_result.stdout"
 
 - name: Collect containers targeted for in-container patches
   ansible.builtin.set_fact:
     _apply_prs_containers: >-
-      {{ _apply_prs.targets | selectattr('container', 'defined')
+      {{ _apply_prs_full.targets | selectattr('container', 'defined')
          | map(attribute='container') | unique | list }}
+    _apply_prs_container_images: {}
 
 - name: Copy the live container-patching script and its helper module
   ansible.builtin.copy:
@@ -146,35 +159,93 @@
     - build_patched_container_image.py
   when: _apply_prs_containers | length > 0
 
+- name: Gather container information
+  # name= keeps this to the targeted containers (~20KB vs ~700KB for all of
+  # them, inspect data is verbose); a template unit's instance names are only
+  # discoverable from the full list, so those fall back to gathering everything.
+  when: _apply_prs_containers | length > 0
+  containers.podman.podman_container_info:
+    name: >-
+      {{ omit if _apply_prs_container_pattern_units | length > 0
+         else _apply_prs_containers }}
+  vars:
+    _apply_prs_container_pattern_units: >-
+      {{ _apply_prs_containers | select('search', '@$') | list }}
+  register: _apply_prs_containers_info
+  changed_when: false
+  # A deploy that just finished can still be (re)creating its units - wait for
+  # the plain-named targets to show up before resolving their images.
+  until: >-
+    (_apply_prs_containers | reject('search', '@$') | list)
+    | difference(_apply_prs_containers_info.containers | map(attribute='Name') | list)
+    | length == 0
+  retries: 12
+  delay: 5
+
 - name: Resolve the running image for each targeted container
   # patch_container_image.py extracts original files from a fresh pull of
   # --base-image, not the live container - it must match what's actually
-  # running or the diff could apply against mismatched content.
-  ansible.builtin.command:
-    cmd: >-
-      podman inspect {{ item }} --format '{{ '{{.ImageName}}' }}'
+  # running or the diff could apply against mismatched content. Template
+  # units (trailing @) resolve through any running instance. Name matching is
+  # container-only, unlike `podman inspect`, which also matches image names.
+  when: _apply_prs_containers | length > 0
+  vars:
+    _apply_prs_container_pattern: >-
+      ^{{ item | regex_replace('@$', '') }}{{ '(-[0-9]+)?$' if item.endswith('@') else '$' }}
+    _apply_prs_container_image: >-
+      {{ _apply_prs_containers_info.containers
+         | selectattr('Name', 'match', _apply_prs_container_pattern)
+         | map(attribute='ImageName') | first | default('', true) }}
+  ansible.builtin.set_fact:
+    _apply_prs_container_images: >-
+      {{ _apply_prs_container_images | combine({item: _apply_prs_container_image}) }}
   loop: "{{ _apply_prs_containers }}"
   loop_control:
     label: "{{ item }}"
-  changed_when: false
-  register: _apply_prs_container_images
+
+- name: Assert each targeted container resolved to an image
+  when: _apply_prs_containers | length > 0
+  ansible.builtin.assert:
+    that:
+      - _apply_prs_container_images[item] | length > 0
+    fail_msg: "No running container matches '{{ item }}'"
+  loop: "{{ _apply_prs_containers }}"
+  loop_control:
+    label: "{{ item }}"
 
 - name: Apply PRs targeting each container via live bind-mount patching
   # Patches on the host and overlays the result via a quadlet Volume=
   # drop-in, restarting the service - no patch/git needed inside the
   # container itself (unlike the host path above).
+  # Per-container --tag: --force wipes the tag root, so a shared tag would
+  # delete trees earlier drop-ins still mount.
   ansible.builtin.command:
     cmd: >-
       python3 /tmp/patch_container_image.py
-      --apply-prs '{{ {"targets": _apply_prs.targets | selectattr("container", "equalto", item.item)
+      --apply-prs '{{ {"targets": _apply_prs_full.targets | selectattr("container", "equalto", item.key)
                        | list} | to_json }}'
-      --container-unit {{ item.item }}
-      --base-image {{ item.stdout | trim }}
+      --container-unit {{ item.key }}
+      --tag {{ item.key }}
+      --base-image {{ item.value }}
       --whole-file
       --force
-  loop: "{{ _apply_prs_container_images.results }}"
+  loop: "{{ _apply_prs_container_images | dict2items }}"
   loop_control:
-    label: "{{ item.item }}"
+    label: "{{ item.key }}"
   register: _apply_prs_container_result
   changed_when: "'No files were changed by the applied diffs.' not in _apply_prs_container_result.stderr"
   failed_when: _apply_prs_container_result.rc != 0
+
+- name: Run post-apply commands
+  # After both patch paths: host files are in place by now, and a container's
+  # overlay must be mounted and restarted first. chdir is host-path only - a
+  # container target's base_dir is a path inside that container.
+  ansible.builtin.command:
+    argv: "{{ item.1 }}"
+    chdir: "{{ item.0.base_dir if item.0.container is not defined else omit }}"
+  loop: >-
+    {{ _apply_prs_full.targets | selectattr('post_apply', 'defined')
+       | subelements('post_apply') }}
+  loop_control:
+    label: "{{ item.0.org }}/{{ item.0.repo }}: {{ item.1 | join(' ') }}"
+  changed_when: true
