@@ -62,7 +62,6 @@ log = logging.getLogger(__name__)
 
 DEFAULT_EXCLUDES = ['*/test/*', '*/spec/*']
 DEFAULT_FORGE = 'https://github.com'
-DEFAULT_API = 'https://api.github.com'
 DEFAULT_RAW = 'https://raw.githubusercontent.com'
 
 
@@ -149,48 +148,55 @@ def fetch_diff(org, repo, pr_number, dest_dir, forge=DEFAULT_FORGE):
     return filename
 
 
-def _github_api_get(url):
-    """GET a GitHub API URL as JSON, using GITHUB_TOKEN if set."""
-    cmd = ['curl', '-sf', '-H', 'Accept: application/vnd.github+json']
-    token = os.environ.get('GITHUB_TOKEN')
-    if token:
-        cmd += ['-H', f'Authorization: Bearer {token}']
-    cmd.append(url)
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        log.error('Failed to fetch %s (curl exit %d)', url, result.returncode)
-        sys.exit(1)
-    return json.loads(result.stdout)
+def fetch_pr_head(org, repo, pr_number):
+    """Return (repo, ref) to fetch a PR's files from, durable against branch or fork deletion.
 
-
-def fetch_pr_head(org, repo, pr_number, forge_api=DEFAULT_API):
-    """Return (repo, ref) to fetch a PR's files from, durable against branch deletion.
-
-    Resolves to the base repo at the PR head commit SHA, not the fork's named
-    branch: a merged/closed PR usually has its fork branch deleted (raw fetch
-    404s), but the head commit stays reachable on the base repo via
-    refs/pull/N/head.
+    refs/pull/N/head stays reachable on the base repo even after a merge/close
+    deletes the fork's named head branch, and is served anonymously by
+    raw.githubusercontent.com.
     """
-    data = _github_api_get(f'{forge_api}/repos/{org}/{repo}/pulls/{pr_number}')
-    return f'{org}/{repo}', data['head']['sha']
+    return f'{org}/{repo}', f'refs/pull/{pr_number}/head'
 
 
-def fetch_pr_changed_files(org, repo, pr_number, forge_api=DEFAULT_API):
-    """Return [{'filename':..., 'status':...}] for a PR, across all pages."""
+def parse_diff_changed_files(diff_path):
+    """Return [{'filename':..., 'status':...}] for a PR diff.
+
+    Mirrors the fields GitHub's pulls/N/files API returns, parsed from the
+    diff itself so no API quota is consumed: 'added' for new files, 'removed'
+    for deletions, 'renamed' for renames, 'modified' otherwise.
+    """
     files = []
-    page = 1
-    while True:
-        url = f'{forge_api}/repos/{org}/{repo}/pulls/{pr_number}/files?per_page=100&page={page}'
-        batch = _github_api_get(url)
-        files.extend(batch)
-        if len(batch) < 100:
-            break
-        page += 1
+    current = None
+    with open(diff_path, encoding='utf-8', errors='replace') as handle:
+        for line in handle:
+            match = re.match(r'^diff --git a/(.+?) b/(.+)$', line)
+            if match:
+                if current is not None:
+                    files.append(current)
+                current = {'filename': match.group(2), 'status': 'modified'}
+                continue
+            if current is None:
+                continue
+            if line.startswith('new file mode'):
+                current['status'] = 'added'
+            elif line.startswith('deleted file mode'):
+                current['status'] = 'removed'
+            elif line.startswith('rename from'):
+                current['status'] = 'renamed'
+    if current is not None:
+        files.append(current)
     return files
 
 
+def fetch_pr_changed_files(org, repo, pr_number, forge=DEFAULT_FORGE):
+    """Return [{'filename':..., 'status':...}] for a PR, parsed from its diff."""
+    with tempfile.TemporaryDirectory(prefix='pr-files-') as tmpdir:
+        diff_file = fetch_diff(org, repo, pr_number, tmpdir, forge)
+        return parse_diff_changed_files(os.path.join(tmpdir, diff_file))
+
+
 def fetch_raw_file(head_repo, head_ref, filename, dest_path, forge_raw=DEFAULT_RAW):
-    """Download a file's content at a ref (branch, tag, or commit SHA). Returns True if found."""
+    """Download a file's content at a ref (branch, tag, SHA, or refs/pull/N/head). Returns True if found."""
     url = f'{forge_raw}/{head_repo}/{head_ref}/{filename}'
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     result = subprocess.run(
