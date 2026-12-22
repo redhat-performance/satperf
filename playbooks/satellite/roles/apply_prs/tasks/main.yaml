@@ -117,6 +117,9 @@
     )
 
 - name: Apply PR (host path)
+  # Serialized across hosts: concurrent curl bursts from this shared source IP
+  # trip GitHub's throttle and lose a random host's request.
+  throttle: 1
   ansible.builtin.shell:
     cmd: >-
       set -o pipefail
@@ -219,6 +222,8 @@
   # container itself (unlike the host path above).
   # Per-container --tag: --force wipes the tag root, so a shared tag would
   # delete trees earlier drop-ins still mount.
+  # See the host-path task: same GitHub throttle risk, same serialization.
+  throttle: 1
   ansible.builtin.command:
     cmd: >-
       python3 /tmp/patch_container_image.py
