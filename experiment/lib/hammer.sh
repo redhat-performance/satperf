@@ -268,9 +268,11 @@ misc() {
                 satellite6
         fi
 
-        section 'Generate satellite-maintain report'
-        as 95-satellite-maintain_report_generate.log \
-            'satellite-maintain report generate'
+        if [[ "$deployment_method" == 'rpm' ]]; then
+            section 'Generate satellite-maintain report'
+            as 95-satellite-maintain_report_generate.log \
+                'satellite-maintain report generate'
+        fi
     fi
 
 } # misc
