@@ -1,0 +1,35 @@
+---
+- name: Normalize the alt images manifest
+  ansible.builtin.set_fact:
+    _alt_images: >-
+      {{ ((alt_images_manifest | from_yaml) if alt_images_manifest is string
+          else alt_images_manifest) | default([], true) }}
+
+- name: Copy the alt images scripts
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../../../scripts/{{ item }}"
+    dest: "/tmp/{{ item }}"
+    mode: '0755'
+  loop:
+    - alt_images.py
+    - build_patched_container_image.py
+
+- name: Write the alt images manifest
+  ansible.builtin.copy:
+    content: "{{ _alt_images | to_nice_json }}"
+    dest: /tmp/alt-images.json
+    mode: '0600'
+
+- name: Build and select alt images
+  ansible.builtin.command:
+    cmd: >-
+      python3 /tmp/alt_images.py
+      --manifest /tmp/alt-images.json
+      --authfile {{ alt_images_authfile }}
+  register: _alt_images_out
+  changed_when: _alt_images_out.stdout is search('ALT_IMAGES_CHANGED=\S')
+
+- name: Show alt images log
+  ansible.builtin.debug:
+    var: _alt_images_out.stderr_lines
+...

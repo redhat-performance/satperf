@@ -1,0 +1,39 @@
+---
+# Example alt images manifest (placeholders only).
+#
+# Each entry rebuilds a product image locally (localhost/<service>:satperf-alt
+# by default) and points the service's <service>.image quadlet at it through
+# /etc/containers/systemd/<service>.image.d/20-satperf-alt-image.conf.
+#
+#   ansible-playbook -i <inventory> playbooks/satellite/alt-images.yaml \
+#     -e @playbooks/satellite/vars/alt-images.yaml
+#
+# During a full deployment, set alt_images / alt_images_capsule and the
+# foremanctl role builds and selects them before deploying.
+#
+# Per entry, besides service and rpms (optional):
+#   apply_prs: {targets: [{org: ..., repo: ..., base_dir: ..., prs: [...]}]}
+#   base: registry.example.com/candlepin:tag   # default: current product image
+#   tag: localhost/candlepin:custom             # default: localhost/candlepin:satperf-alt
+#   entrypoint: [...]                            # optional, exec form, e.g. a container init
+#   cmd: [...]                                   # optional, exec form; the base CMD otherwise
+alt_images:
+  - service: candlepin
+    # URL, NVR or local path; installed in one dnf transaction. List only the
+    # packages to replace, matching what the base image already ships.
+    rpms:
+      - https://rpms.example.com/path/to/tomcat-<version>.noarch.rpm
+      - https://rpms.example.com/path/to/tomcat-lib-<version>.noarch.rpm
+
+# Running the proxy under a reaping init. There is no Init= key for quadlet's
+# container units, so the init goes in the image; the CMD must be restated in
+# exec form or the init would exec /bin/sh -c and swallow signals. The tag is
+# the reference capsules already pull, so publishing it needs no capsule change.
+#  - service: foreman-proxy
+#    rpms: [catatonit]
+#    entrypoint: [/usr/libexec/catatonit/catatonit, --]
+#    cmd: [/usr/share/foreman-proxy/bin/smart-proxy]
+#    tag: registry.redhat.io/satellite/foreman-proxy-rhel10:stream
+
+alt_images_capsule: []
+...

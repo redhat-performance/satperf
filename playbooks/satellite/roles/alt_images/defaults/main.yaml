@@ -1,0 +1,8 @@
+---
+# List of {service, rpms, apply_prs, base, tag} entries, or the same as a
+# JSON/YAML string. An empty list removes every alt image override.
+# Callers set alt_images (Satellite) / alt_images_capsule; the role reads its
+# own input name so a play can redirect it even when alt_images is an extra-var.
+alt_images_manifest: "{{ alt_images | default([]) }}"
+alt_images_authfile: /etc/foreman/registry-auth.json
+...

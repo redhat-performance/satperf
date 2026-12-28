@@ -1,0 +1,12 @@
+---
+# Expects: _foremanctl_features_add, _foremanctl_features_remove (both optional)
+- name: Pull images
+  ansible.builtin.include_tasks: run_deployer.yaml
+  vars:
+    _foremanctl_args: >-
+      {{ ['pull-images',
+          _foremanctl_features_remove | d([])
+            | map('regex_replace', '^(.+)$', '--remove-feature \1') | join(' '),
+          _foremanctl_features_add | d([])
+            | map('regex_replace', '^(.+)$', '--add-feature \1') | join(' ')] }}
+...

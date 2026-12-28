@@ -1,0 +1,58 @@
+---
+# Expects: _foremanctl_args
+# Optional: _foremanctl_args_redacted (shown instead of _foremanctl_args),
+#           _foremanctl_measurement (metric name for the e() timing line)
+- name: Show command line
+  ansible.builtin.debug:
+    msg: >-
+      {{ ([_deployer] + (_foremanctl_args_redacted | d(_foremanctl_args)))
+         | reject('equalto', '') | join(' ') }}
+
+- name: Run deployer command
+  ansible.builtin.command:
+    cmd: >-
+      {{ ([_deployer] + _foremanctl_args) | reject('equalto', '') | join(' ') }}
+  register: _foremanctl_cmd_out
+  # XXX: failed_when false (rather than ignore_errors/no_log) so Ansible never marks
+  # this task itself as failed - a failed task prints its full, uncensored result
+  # (including the raw cmd, which may embed a secret) via Ansible's own fatal-task
+  # echo, and no_log would instead wipe out stdout_lines/stderr_lines needed below.
+  failed_when: false
+  changed_when: true
+
+- name: Show return code
+  ansible.builtin.debug:
+    var: _foremanctl_cmd_out.rc
+
+- name: Show output
+  ansible.builtin.debug:
+    var: _foremanctl_cmd_out.stdout_lines
+
+- name: Show error output
+  ansible.builtin.debug:
+    var: _foremanctl_cmd_out.stderr_lines
+
+- name: Assert deployer command succeeded
+  ansible.builtin.assert:
+    that:
+      - _foremanctl_cmd_out.rc | d(1) == 0
+    fail_msg: >-
+      {{ _deployer }} {{ _foremanctl_args | first }} failed
+      (rc={{ _foremanctl_cmd_out.rc | d('unknown') }}); see output above
+    success_msg: "{{ _deployer }} {{ _foremanctl_args | first }} succeeded"
+
+- name: Calculate command duration
+  when: _foremanctl_measurement is defined
+  ansible.builtin.set_fact:
+    _foremanctl_cmd_duration: >-
+      {{ (_foremanctl_cmd_out.end | to_datetime('%Y-%m-%d %H:%M:%S.%f')).timestamp()
+         - (_foremanctl_cmd_out.start | to_datetime('%Y-%m-%d %H:%M:%S.%f')).timestamp() }}
+
+- name: Show measurement
+  when: _foremanctl_measurement is defined
+  ansible.builtin.debug:
+    msg: >-
+      {{ _foremanctl_measurement }} {{ _foremanctl_cmd_out.start }}
+      to {{ _foremanctl_cmd_out.end }}
+      taking {{ _foremanctl_cmd_duration }} seconds
+...
