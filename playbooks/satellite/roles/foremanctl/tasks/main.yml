@@ -119,7 +119,7 @@
   when: certificates_default_algorithms_csv is defined and certificates_default_algorithms_csv | length > 0
   ansible.builtin.set_fact:
     _foremanctl_cert_alg_args: >-
-      {{ ['--remove-certificate-algorithm RSA']
+      {{ (['--remove-certificate-algorithm RSA'] if 'RSA' not in certificates_default_algorithms_csv else [])
          + (certificates_default_algorithms_csv.split(',') | map('trim') | map('regex_replace', '^', '--add-certificate-algorithm ') | list) }}
 
 - name: Pull images
