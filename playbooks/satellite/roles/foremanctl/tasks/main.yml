@@ -1,13 +1,4 @@
 ---
-# Force the deployer's IPv6 network when the host has a public IPv6 (on-link v6
-# envs lack the default route foremanctl autodetects). public_ip6 is deterministic;
-# ansible_facts.all_ipv6_addresses is unreliable for noprefixroute addresses.
-# XXX: --ipv6 comes from pablomh/foremanctl#48 (applied via apply_prs, not yet
-# merged); drop this flag and its apply_prs entry once #48 ships in a build.
-- name: Determine the --ipv6 deploy flag (on when the host has a public IPv6)
-  ansible.builtin.set_fact:
-    _foremanctl_ipv6_opt: "{{ '--ipv6 true' if public_ip6 is defined else '' }}"
-
 - name: Set deployment facts for server install
   when: foremanctl_deployment_type == 'server'
   block:
@@ -124,6 +115,13 @@
 #   ansible.builtin.debug:
 #     msg: "{{ (_foremanctl_images_yml.content | b64decode).split('\n') }}"
 
+- name: Build certificate algorithm deploy args
+  when: certificates_default_algorithms_csv is defined and certificates_default_algorithms_csv | length > 0
+  ansible.builtin.set_fact:
+    _foremanctl_cert_alg_args: >-
+      {{ ['--remove-certificate-algorithm RSA']
+         + (certificates_default_algorithms_csv.split(',') | map('trim') | map('regex_replace', '^', '--add-certificate-algorithm ') | list) }}
+
 - name: Pull images
   when:
     - foremanctl_deployment_type == 'server'
@@ -169,16 +167,16 @@
         - name: Set basic deployment command line
           ansible.builtin.set_fact:
             _foremanctl_initial_deploy_cmd: >-
-              {{ [_foremanctl_deploy_cmd,
+              {{ ([_foremanctl_deploy_cmd,
                   '--initial-admin-password ' ~ (password | default(foreman_password)),
-                  '--flavor satellite' if _is_satellite_product | bool else '',
-                  _foremanctl_ipv6_opt]
+                  '--flavor satellite' if _is_satellite_product | bool else '']
+                 + (_foremanctl_cert_alg_args | default([])))
                  | reject('equalto', '') | join(' ') }}
             _foremanctl_initial_deploy_cmd_redacted: >-
-              {{ [_foremanctl_deploy_cmd,
+              {{ ([_foremanctl_deploy_cmd,
                   '--initial-admin-password [redacted]',
-                  '--flavor satellite' if _is_satellite_product | bool else '',
-                  _foremanctl_ipv6_opt]
+                  '--flavor satellite' if _is_satellite_product | bool else '']
+                 + (_foremanctl_cert_alg_args | default([])))
                  | reject('equalto', '') | join(' ') }}
 
         - name: Show redacted deployment command line
@@ -388,8 +386,7 @@
                '--auth-bundle ' ~ foremanctl_proxy_auth_bundle_dest_path,
                '--foreman-fqdn ' ~ (groups['satellite6'] | first)]
               + (['--registration-url ' ~ _foremanctl_capsule_lb_url,
-                  '--templates-url ' ~ _foremanctl_capsule_lb_url] if _foremanctl_capsule_lb is defined else [])
-              + [_foremanctl_ipv6_opt])
+                  '--templates-url ' ~ _foremanctl_capsule_lb_url] if _foremanctl_capsule_lb is defined else []))
              | reject('equalto', '') | join(' ') }}
 
     - name: Show proxy deployment command line
