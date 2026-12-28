@@ -7,7 +7,7 @@
     - name: Set features deployment command line
       ansible.builtin.set_fact:
         _foremanctl_add_features_cmd: >-
-          {{ [_foremanctl_features_command,
+          {{ [_deployer, _foremanctl_features_command,
               _foremanctl_features_remove
                 | map('regex_replace', '^(.+)$', '--remove-feature \1') | join(' '),
               _foremanctl_features_add
