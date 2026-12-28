@@ -125,106 +125,35 @@
 - name: Pull images
   when:
     - foremanctl_deployment_type == 'server'
-  block:
-    - name: Set command line to pull images
-      ansible.builtin.set_fact:
-        _foremanctl_pull_images_cmd: "{{ _deployer }} pull-images"
+  ansible.builtin.include_tasks: pull_images.yaml
 
-    - name: Show command line to pull images
-      ansible.builtin.debug:
-        msg: "{{ _foremanctl_pull_images_cmd }}"
-
-    - name: Pull images
-      ansible.builtin.command:
-        cmd: "{{ _foremanctl_pull_images_cmd }}"
-      register: _foremanctl_pull_images_cmd_out
-      # XXX: Ignore errors in order to be able to show `_foremanctl_pull_images_cmd_out.stdout_lines`
-      ignore_errors: true
-      changed_when: true
-
-    - name: Show pull images output
-      ansible.builtin.debug:
-        var: _foremanctl_pull_images_cmd_out.stdout_lines
-      failed_when:
-        - _foremanctl_pull_images_cmd_out is failed
-
-    - name: Show pull images error output
-      ansible.builtin.debug:
-        var: _foremanctl_pull_images_cmd_out.stderr_lines
-      failed_when:
-        - _foremanctl_pull_images_cmd_out is failed
+# Before deploy, so services start from the patched images (e.g. a Tomcat fix
+# Candlepin needs to serve ML-DSA-87 at all).
+- name: Alt images
+  when:
+    - foremanctl_deployment_type == 'server'
+    - alt_images is defined
+  ansible.builtin.include_role:
+    name: alt_images
 
 - name: Foreman server deployment
   when:
     - foremanctl_deployment_type == 'server'
   block:
-    - name: Set command line to deploy
-      ansible.builtin.set_fact:
-        _foremanctl_deploy_cmd: "{{ _deployer }} deploy"
-
     - name: Initial deployment
-      block:
-        - name: Set basic deployment command line
-          ansible.builtin.set_fact:
-            _foremanctl_initial_deploy_cmd: >-
-              {{ ([_foremanctl_deploy_cmd,
-                  '--initial-admin-password ' ~ (password | default(foreman_password)),
-                  '--flavor satellite' if _is_satellite_product | bool else '']
-                 + (_foremanctl_cert_alg_args | default([])))
-                 | reject('equalto', '') | join(' ') }}
-            _foremanctl_initial_deploy_cmd_redacted: >-
-              {{ ([_foremanctl_deploy_cmd,
-                  '--initial-admin-password [redacted]',
-                  '--flavor satellite' if _is_satellite_product | bool else '']
-                 + (_foremanctl_cert_alg_args | default([])))
-                 | reject('equalto', '') | join(' ') }}
-
-        - name: Show redacted deployment command line
-          ansible.builtin.debug:
-            msg: "{{ _foremanctl_initial_deploy_cmd_redacted }}"
-
-        - name: Run deployment
-          ansible.builtin.command:
-            cmd: "{{ _foremanctl_initial_deploy_cmd }}"
-          register: _foremanctl_initial_deploy_cmd_out
-          # XXX: failed_when false (rather than ignore_errors/no_log) so Ansible never marks
-          # this task itself as failed - a failed task prints its full, uncensored result
-          # (including the raw admin password embedded in cmd) via Ansible's own fatal-task
-          # echo, and no_log would instead wipe out stdout_lines/stderr_lines needed below.
-          failed_when: false
-          changed_when: true
-
-        - name: Show deployment return code
-          ansible.builtin.debug:
-            var: _foremanctl_initial_deploy_cmd_out.rc
-
-        - name: Show deployment output
-          ansible.builtin.debug:
-            var: _foremanctl_initial_deploy_cmd_out.stdout_lines
-
-        - name: Show deployment error output
-          ansible.builtin.debug:
-            var: _foremanctl_initial_deploy_cmd_out.stderr_lines
-
-        - name: Assert deployment succeeded
-          ansible.builtin.assert:
-            that:
-              - _foremanctl_initial_deploy_cmd_out.rc == 0
-            fail_msg: "foremanctl deploy failed (rc={{ _foremanctl_initial_deploy_cmd_out.rc }}); see output above"
-            success_msg: foremanctl deploy succeeded
-
-        - name: Calculate deployment duration
-          ansible.builtin.set_fact:
-            _foremanctl_deploy_duration: >-
-              {{ (_foremanctl_initial_deploy_cmd_out.end | to_datetime('%Y-%m-%d %H:%M:%S.%f')).timestamp()
-                 - (_foremanctl_initial_deploy_cmd_out.start | to_datetime('%Y-%m-%d %H:%M:%S.%f')).timestamp() }}
-
-        - name: Show deployment duration
-          ansible.builtin.debug:
-            msg: >-
-              ForemanctlDeploy {{ _foremanctl_initial_deploy_cmd_out.start }}
-              to {{ _foremanctl_initial_deploy_cmd_out.end }}
-              taking {{ _foremanctl_deploy_duration }} seconds
+      ansible.builtin.include_tasks: run_deployer.yaml
+      vars:
+        _foremanctl_args: >-
+          {{ ['deploy',
+              '--initial-admin-password ' ~ (password | default(foreman_password)),
+              '--flavor satellite' if _is_satellite_product | bool else '']
+             + (_foremanctl_cert_alg_args | default([])) }}
+        _foremanctl_args_redacted: >-
+          {{ ['deploy',
+              '--initial-admin-password [redacted]',
+              '--flavor satellite' if _is_satellite_product | bool else '']
+             + (_foremanctl_cert_alg_args | default([])) }}
+        _foremanctl_measurement: ForemanctlDeploy
 
     - name: Add/remove features
       block:
@@ -237,9 +166,17 @@
         - name: Add/remove features deployment
           ansible.builtin.include_tasks: add_remove_features.yaml
           vars:
-            _foremanctl_features_deploy_cmd: "{{ _foremanctl_deploy_cmd }}"
+            _foremanctl_features_command: deploy
             _foremanctl_features_add: "{{ foremanctl_add_features }}"
             _foremanctl_features_remove: "{{ foremanctl_remove_features }}"
+
+    - name: Pull images for added/removed features
+      when:
+        - (foremanctl_add_features | length > 0) or (foremanctl_remove_features | length > 0)
+      ansible.builtin.include_tasks: pull_images.yaml
+      vars:
+        _foremanctl_features_add: "{{ foremanctl_add_features }}"
+        _foremanctl_features_remove: "{{ foremanctl_remove_features }}"
 
     - name: Apply PRs to the deployed product
       # Unlike the pre-deploy Apply PRs above, this targets code inside the
@@ -288,10 +225,6 @@
         # onto its single https_port - see haproxy role and _registration_proxy_port.
         _foremanctl_capsule_lb_url: "https://{{ _foremanctl_capsule_lb }}:{{ _registration_proxy_port }}"
 
-    - name: Set command line to deploy proxy
-      ansible.builtin.set_fact:
-        _foremanctl_deploy_proxy_cmd: "{{ _deployer }} deploy-proxy"
-
     - name: Redirect capsule image pulls to the Satellite Server registry
       when: _is_satellite_product | bool
       ansible.builtin.include_tasks: configure_registry_mirror.yaml
@@ -310,41 +243,24 @@
           - registry.redhat.io/satellite
           - registry.redhat.io/rhel10
 
+    - name: Alt images
+      when: alt_images_capsule is defined
+      ansible.builtin.include_role:
+        name: alt_images
+      vars:
+        alt_images_manifest: "{{ alt_images_capsule }}"
+
     - name: Generate proxy auth bundle on the Foreman server
       delegate_to: "{{ groups['satellite6'] | first }}"
       block:
-        - name: Set auth bundle command line
-          ansible.builtin.set_fact:
-            _foremanctl_auth_bundle_cmd: >-
-              {{ [_deployer,
-                  'auth-bundle',
+        - name: Generate auth bundle
+          ansible.builtin.include_tasks: run_deployer.yaml
+          vars:
+            _foremanctl_args: >-
+              {{ ['auth-bundle',
                   ('--proxy-alias ' ~ _foremanctl_capsule_lb ~ ' --certificate-renew')
                   if _foremanctl_capsule_lb is defined else '',
-                  inventory_hostname]
-                 | reject('equalto', '') | join(' ') }}
-
-        - name: Show auth bundle command line
-          ansible.builtin.debug:
-            msg: "{{ _foremanctl_auth_bundle_cmd }}"
-
-        - name: Generate auth bundle
-          ansible.builtin.command:
-            cmd: "{{ _foremanctl_auth_bundle_cmd }}"
-          register: _foremanctl_auth_bundle_cmd_out
-          ignore_errors: true
-          changed_when: true
-
-        - name: Show auth bundle output
-          ansible.builtin.debug:
-            var: _foremanctl_auth_bundle_cmd_out.stdout_lines
-          failed_when:
-            - _foremanctl_auth_bundle_cmd_out is failed
-
-        - name: Show auth bundle error output
-          ansible.builtin.debug:
-            var: _foremanctl_auth_bundle_cmd_out.stderr_lines
-          failed_when:
-            - _foremanctl_auth_bundle_cmd_out is failed
+                  inventory_hostname] }}
 
         - name: Read generated auth bundle
           ansible.builtin.slurp:
@@ -378,57 +294,24 @@
       ansible.builtin.set_fact:
         _foremanctl_proxy_flavor: capsule
 
-    - name: Set proxy deployment command line
-      ansible.builtin.set_fact:
-        _foremanctl_initial_deploy_proxy_cmd: >-
-          {{ ([_foremanctl_deploy_proxy_cmd,
-               '--flavor ' ~ _foremanctl_proxy_flavor,
-               '--auth-bundle ' ~ foremanctl_proxy_auth_bundle_dest_path,
-               '--foreman-fqdn ' ~ (groups['satellite6'] | first)]
-              + (['--registration-url ' ~ _foremanctl_capsule_lb_url,
-                  '--templates-url ' ~ _foremanctl_capsule_lb_url] if _foremanctl_capsule_lb is defined else []))
-             | reject('equalto', '') | join(' ') }}
-
-    - name: Show proxy deployment command line
-      ansible.builtin.debug:
-        msg: "{{ _foremanctl_initial_deploy_proxy_cmd }}"
-
-    - name: Run proxy deployment
-      ansible.builtin.command:
-        cmd: "{{ _foremanctl_initial_deploy_proxy_cmd }}"
-      register: _foremanctl_deploy_proxy_cmd_out
-      ignore_errors: true
-      changed_when: true
-
-    - name: Show proxy deployment output
-      ansible.builtin.debug:
-        var: _foremanctl_deploy_proxy_cmd_out.stdout_lines
-      failed_when:
-        - _foremanctl_deploy_proxy_cmd_out is failed
-
-    - name: Show proxy deployment error output
-      ansible.builtin.debug:
-        var: _foremanctl_deploy_proxy_cmd_out.stderr_lines
-      failed_when:
-        - _foremanctl_deploy_proxy_cmd_out is failed
-
-    - name: Calculate proxy deployment duration
-      ansible.builtin.set_fact:
-        _foremanctl_deploy_proxy_duration: >-
-          {{ (_foremanctl_deploy_proxy_cmd_out.end | to_datetime('%Y-%m-%d %H:%M:%S.%f')).timestamp()
-             - (_foremanctl_deploy_proxy_cmd_out.start | to_datetime('%Y-%m-%d %H:%M:%S.%f')).timestamp() }}
-
-    - name: Show proxy deployment duration
-      ansible.builtin.debug:
-        msg: >-
-          ForemanctlDeployProxy {{ _foremanctl_deploy_proxy_cmd_out.start }}
-          to {{ _foremanctl_deploy_proxy_cmd_out.end }}
-          taking {{ _foremanctl_deploy_proxy_duration }} seconds
+    - name: Proxy deployment
+      ansible.builtin.include_tasks: run_deployer.yaml
+      vars:
+        _foremanctl_args: >-
+          {{ ['deploy-proxy',
+              '--flavor ' ~ _foremanctl_proxy_flavor,
+              '--auth-bundle ' ~ foremanctl_proxy_auth_bundle_dest_path,
+              '--foreman-fqdn ' ~ (groups['satellite6'] | first),
+              ('--registration-url ' ~ _foremanctl_capsule_lb_url
+               if _foremanctl_capsule_lb is defined else ''),
+              ('--templates-url ' ~ _foremanctl_capsule_lb_url
+               if _foremanctl_capsule_lb is defined else '')] }}
+        _foremanctl_measurement: ForemanctlDeployProxy
 
     - name: Add/remove features deployment
       ansible.builtin.include_tasks: add_remove_features.yaml
       vars:
-        _foremanctl_features_deploy_cmd: "{{ _foremanctl_deploy_proxy_cmd }}"
+        _foremanctl_features_command: deploy-proxy
         _foremanctl_features_add: "{{ foremanctl_proxy_add_features }}"
         _foremanctl_features_remove: "{{ foremanctl_proxy_remove_features }}"
 
