@@ -163,20 +163,20 @@
             foremanctl_add_features: "{{ (foremanctl_add_features | d([])) + ['iop'] }}"
             # foremanctl_remove_features: "{{ (foremanctl_remove_features | d([])) + ['cloud-connector'] }}"
 
+        - name: Pull images for added/removed features
+          when:
+            - (foremanctl_add_features | d([]) | length > 0) or (foremanctl_remove_features | d([]) | length > 0)
+          ansible.builtin.include_tasks: pull_images.yaml
+          vars:
+            _foremanctl_features_add: "{{ foremanctl_add_features }}"
+            _foremanctl_features_remove: "{{ foremanctl_remove_features }}"
+
         - name: Add/remove features deployment
           ansible.builtin.include_tasks: add_remove_features.yaml
           vars:
             _foremanctl_features_command: deploy
             _foremanctl_features_add: "{{ foremanctl_add_features }}"
             _foremanctl_features_remove: "{{ foremanctl_remove_features }}"
-
-    - name: Pull images for added/removed features
-      when:
-        - (foremanctl_add_features | length > 0) or (foremanctl_remove_features | length > 0)
-      ansible.builtin.include_tasks: pull_images.yaml
-      vars:
-        _foremanctl_features_add: "{{ foremanctl_add_features }}"
-        _foremanctl_features_remove: "{{ foremanctl_remove_features }}"
 
     - name: Apply PRs to the deployed product
       # Unlike the pre-deploy Apply PRs above, this targets code inside the
