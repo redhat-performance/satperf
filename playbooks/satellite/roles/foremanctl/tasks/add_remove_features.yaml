@@ -1,5 +1,5 @@
 ---
-# Expects: _foremanctl_features_deploy_cmd, _foremanctl_features_add, _foremanctl_features_remove
+# Expects: _foremanctl_features_command, _foremanctl_features_add, _foremanctl_features_remove
 - name: Add/remove features deployment
   when:
     - (_foremanctl_features_add | length > 0) or (_foremanctl_features_remove | length > 0)
@@ -7,7 +7,7 @@
     - name: Set features deployment command line
       ansible.builtin.set_fact:
         _foremanctl_add_features_cmd: >-
-          {{ [_foremanctl_features_deploy_cmd,
+          {{ [_foremanctl_features_command,
               _foremanctl_features_remove
                 | map('regex_replace', '^(.+)$', '--remove-feature \1') | join(' '),
               _foremanctl_features_add
