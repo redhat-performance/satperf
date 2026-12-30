@@ -51,7 +51,7 @@
             _foremanctl_setup_infra_images_cmd: >-
               {{ [_deployer, 'setup-infra-images',
                   '--organization "' ~ _organization ~ '"',
-                  '--air-gapped' if foremanctl_capsule_images_prefer_local_push | bool else '']
+                  '--air-gapped' if foremanctl_capsule_images_prefer_local_push | bool and air_gapped | default(false) | bool else '']
                  | reject('equalto', '') | join(' ') }}
 
         - name: Show command line to publish infra container images
