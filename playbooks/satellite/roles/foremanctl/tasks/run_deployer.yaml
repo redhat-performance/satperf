@@ -37,9 +37,13 @@
     that:
       - _foremanctl_cmd_out.rc | d(1) == 0
     fail_msg: >-
-      {{ _deployer }} {{ _foremanctl_args | first }} failed
-      (rc={{ _foremanctl_cmd_out.rc | d('unknown') }}); see output above
-    success_msg: "{{ _deployer }} {{ _foremanctl_args | first }} succeeded"
+      {{ _deployer }}
+      {{ (_foremanctl_args_redacted | d(_foremanctl_args)) | reject('equalto', '') | join(' ') }}
+      failed (rc={{ _foremanctl_cmd_out.rc | d('unknown') }}); see output above
+    success_msg: >-
+      {{ _deployer }}
+      {{ (_foremanctl_args_redacted | d(_foremanctl_args)) | reject('equalto', '') | join(' ') }}
+      succeeded
 
 - name: Calculate command duration
   when: _foremanctl_measurement is defined
