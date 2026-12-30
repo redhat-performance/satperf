@@ -29,17 +29,6 @@
     - name: Show features deployment output
       ansible.builtin.debug:
         var: _foremanctl_add_features_cmd_out.stdout_lines
-
-    - name: Show features deployment error output
-      ansible.builtin.debug:
-        var: _foremanctl_add_features_cmd_out.stderr_lines
-
-    - name: Assert features deployment succeeded
-      ansible.builtin.assert:
-        that:
-          - _foremanctl_add_features_cmd_out.rc == 0
-        fail_msg: >-
-          foremanctl add/remove features failed (rc={{ _foremanctl_add_features_cmd_out.rc }});
-          see output above
-        success_msg: foremanctl add/remove features succeeded
+      failed_when:
+        - _foremanctl_add_features_cmd_out is failed
 ...

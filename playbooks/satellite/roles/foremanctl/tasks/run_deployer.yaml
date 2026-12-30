@@ -27,10 +27,12 @@
 - name: Show output
   ansible.builtin.debug:
     var: _foremanctl_cmd_out.stdout_lines
+  when: _foremanctl_cmd_out.stdout_lines | d([]) | length > 0
 
 - name: Show error output
   ansible.builtin.debug:
     var: _foremanctl_cmd_out.stderr_lines
+  when: _foremanctl_cmd_out.rc | d(1) != 0
 
 - name: Assert deployer command succeeded
   ansible.builtin.assert:

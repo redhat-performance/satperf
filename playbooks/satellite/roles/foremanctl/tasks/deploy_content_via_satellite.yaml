@@ -70,10 +70,4 @@
             var: _foremanctl_setup_infra_images_cmd_out.stdout_lines
           failed_when:
             - _foremanctl_setup_infra_images_cmd_out is failed
-
-        - name: Show publish infra container images error output
-          ansible.builtin.debug:
-            var: _foremanctl_setup_infra_images_cmd_out.stderr_lines
-          failed_when:
-            - _foremanctl_setup_infra_images_cmd_out is failed
 ...
