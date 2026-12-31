@@ -52,7 +52,8 @@
           - size | int % 4 == 0
         fail_msg: >-
           size must be a multiple of 4 (got {{ size }}): containers are
-          selected in groups of 4 (2×EL8 + 1×EL9 + 1×EL10)
+          selected in groups of 4 (weights derived from containers_images,
+          must sum to 4)
 
     - name: Reuse hosts - set containers_used_count to 0
       when:
@@ -89,11 +90,38 @@
               ansible.builtin.set_fact:
                 containers_used_count: "{{ containers_used_count_cmd.stdout }}"
 
+    - name: Assert containers_images is defined
+      ansible.builtin.assert:
+        that:
+          - containers_images is defined and containers_images | length > 0
+        fail_msg: "containers_images must be defined in the inventory (list of image_name/image_pct dicts)"
+
+    - name: Compute per-EL selection weights from containers_images
+      loop: "{{ containers_images }}"
+      ansible.builtin.set_fact:
+        el_weights: >-
+          {{ (el_weights | default([])) +
+             [{'el': item.image_name | regex_search('el[0-9]+'),
+                'weight': (item.image_pct | float * 4) | round | int}] }}
+
+    - name: Assert per-EL weights are valid and sum to 4
+      ansible.builtin.assert:
+        that:
+          - (el_weights | rejectattr('el', 'none') | list) | length == el_weights | length
+          - (el_weights | map(attribute='weight') | sum) == 4
+        fail_msg: >-
+          containers_images image_pct values must map to valid EL release tags
+          and integer weights summing to 4 (e.g. 0.25/0.5/0.25 -> el8=1, el9=2, el10=1);
+          got {{ el_weights }}
+
     - name: Set required variables
       ansible.builtin.set_fact:
         used_count: "{{ (containers_used_count | int / 4) | int }}"
         select_size: "{{ (size | int / 4) | int }}"
         local_inventory: "clients_{{ size }}.ini"
+        el_weights_flat: >-
+          {{ el_weights | map(attribute='el') | zip(el_weights | map(attribute='weight'))
+             | map('join', '=') | join(' ') }}
 
     - name: Generate list of containers we are going to use
       ansible.builtin.shell:
@@ -105,20 +133,23 @@
 
           rm -f {{ local_inventory }}
 
-          for el_version in el8 el9 el10; do
-              if [[ "$el_version" == 'el8' ]]; then
-                  start_line="$(( used_count * 2 ))"
-                  end_line="$(( start_line + ( select_size * 2 ) ))"
-              else
-                  start_line="$(( used_count ))"
-                  end_line="$(( start_line + select_size ))"
+          for entry in {{ el_weights_flat }}; do
+              el_version="${entry%%=*}"
+              weight="${entry##*=}"
+              start_line="$(( used_count * weight ))"
+              end_line="$(( start_line + ( select_size * weight ) ))"
+
+              selected="$(awk -v EL="$el_version" -v START_LINE=$start_line -v END_LINE=$end_line \
+                '$0 ~ "^"EL"-" { n++; if (n > START_LINE && n <= END_LINE) print $NF }' \
+                /root/container-ips.shuffled)"
+              count=$(grep -c . <<<"$selected" || true)
+
+              if (( count != end_line - start_line )); then
+                  echo "Not enough $el_version: wanted $(( end_line - start_line )), got $count" >&2
+                  exit 1
               fi
 
-              awk -v EL=$el_version '$0 ~ "^"EL"-" {print $0}' \
-                /root/container-ips.shuffled |
-                awk -v START_LINE=$start_line -v END_LINE=$end_line \
-                'NR > START_LINE && NR <= END_LINE {print $NF}' |
-                tee -a {{ local_inventory }}
+              [[ -n "$selected" ]] && printf '%s\n' "$selected" | tee -a {{ local_inventory }}
           done
       register: clients_ini
       changed_when: false
