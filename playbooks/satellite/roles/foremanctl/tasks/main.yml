@@ -115,6 +115,15 @@
 #   ansible.builtin.debug:
 #     msg: "{{ (_foremanctl_images_yml.content | b64decode).split('\n') }}"
 
+# Before deploy, so services start from the patched images (e.g. a Tomcat fix
+# Candlepin needs to serve ML-DSA-87 at all).
+- name: Alt images
+  when:
+    - foremanctl_deployment_type == 'server'
+    - alt_images is defined
+  ansible.builtin.include_role:
+    name: alt_images
+
 - name: Foreman server deployment
   when:
     - foremanctl_deployment_type == 'server'
@@ -129,13 +138,6 @@
 
     - name: Pull images
       ansible.builtin.include_tasks: pull_images.yaml
-
-    # Before deploy, so services start from the patched images (e.g. a Tomcat fix
-    # Candlepin needs to serve ML-DSA-87 at all).
-    - name: Alt images
-      when: alt_images is defined
-      ansible.builtin.include_role:
-        name: alt_images
 
     - name: Initial deployment
       ansible.builtin.include_tasks: run_deployer.yaml
