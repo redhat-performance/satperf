@@ -121,7 +121,7 @@
     _foremanctl_cert_alg_args: >-
       {{ (['--remove-certificate-algorithm RSA'] if 'RSA' not in certificates_default_algorithms_csv else [])
          + (certificates_default_algorithms_csv.split(',') | map('trim') | map('regex_replace', '^', '--add-certificate-algorithm ') | list)
-         + (['--certificate-ca-renew'] if 'ML-DSA-87' in certificates_default_algorithms_csv else []) }}
+         + ['--certificate-ca-renew'] }}
 
 - name: Pull images
   when:
