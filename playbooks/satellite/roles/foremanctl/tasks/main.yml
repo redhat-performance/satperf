@@ -121,7 +121,7 @@
     _foremanctl_cert_alg_args: >-
       {{ (['--remove-certificate-algorithm RSA'] if 'RSA' not in certificates_default_algorithms_csv else [])
          + (certificates_default_algorithms_csv.split(',') | map('trim') | map('regex_replace', '^', '--add-certificate-algorithm ') | list)
-         + ['--certificate-ca-renew'] }}
+         + (['--certificate-ca-renew'] if 'ML-DSA-87' in certificates_default_algorithms_csv else []) }}
 
 - name: Pull images
   when:
@@ -164,13 +164,13 @@
             foremanctl_add_features: "{{ (foremanctl_add_features | d([])) + ['iop'] }}"
             # foremanctl_remove_features: "{{ (foremanctl_remove_features | d([])) + ['cloud-connector'] }}"
 
-        - name: Pull images for added/removed features
-          when:
-            - (foremanctl_add_features | d([]) | length > 0) or (foremanctl_remove_features | d([]) | length > 0)
-          ansible.builtin.include_tasks: pull_images.yaml
-          vars:
-            _foremanctl_features_add: "{{ foremanctl_add_features }}"
-            _foremanctl_features_remove: "{{ foremanctl_remove_features }}"
+        # - name: Pull images for added/removed features
+        #   when:
+        #     - (foremanctl_add_features | d([]) | length > 0) or (foremanctl_remove_features | d([]) | length > 0)
+        #   ansible.builtin.include_tasks: pull_images.yaml
+        #   vars:
+        #     _foremanctl_features_add: "{{ foremanctl_add_features }}"
+        #     _foremanctl_features_remove: "{{ foremanctl_remove_features }}"
 
         - name: Add/remove features deployment
           ansible.builtin.include_tasks: add_remove_features.yaml
